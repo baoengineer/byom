@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+
+- `openai-codex` provider: a second, separate route to OpenAI models through an optional local [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), next to `openai` (Sign in with ChatGPT). The proxy holds the Codex sign-in and refreshes it; byom holds only the proxy's client key and forwards Anthropic Messages to it, so Claude Code keeps running the tools. `byom login openai-codex` checks the proxy at `http://127.0.0.1:8317` (or `providers.openai-codex.base_url`) before saving the key and says what to do when the proxy is not installed, stopped, rejects the key or has no Codex sign-in. Models are the IDs the proxy serves and appear in `/model` as `openai-codex/<model>`. `byom doctor` and `byom models` report a stopped proxy. An authorization refusal from OpenAI or the workspace is shown with its reason, and byom never moves a request from one OpenAI route to the other. Setup: [docs/CONFIGURATION.md](docs/CONFIGURATION.md#openai-codex-through-cliproxyapi).
+
 ## 0.4.2
 
 - Security: jsonwebtoken 10.4, which byom uses to check the ChatGPT sign-in token, fixes a type confusion that could let a malformed token pass validation.
