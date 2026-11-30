@@ -285,7 +285,11 @@ pub async fn refresh(config: &crate::config::Config) -> Vec<Entry> {
                 let mut ids = discover(&client, &provider, key.as_deref())
                     .await
                     .unwrap_or_default();
-                if ids.is_empty() && provider.auth == Auth::ApiKey {
+                // The Codex proxy serves only what its sign-in allows, so nothing is guessed.
+                if ids.is_empty()
+                    && provider.auth == Auth::ApiKey
+                    && provider.id != crate::codexproxy::ID
+                {
                     ids = dev_models
                         .as_object()
                         .into_iter()

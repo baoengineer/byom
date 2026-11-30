@@ -18,6 +18,7 @@ Claude Code stays unmodified. Its tools, subagents, hooks, MCP servers, skills, 
 claude (official)
   ▼
 byom router (127.0.0.1) ─┬─ openai/*        → ChatGPT plan (Sign in with ChatGPT)
+                         ├─ openai-codex/*  → Codex through a local CLIProxyAPI (optional)
                          ├─ zai/*, kimi/*, minimax/*, deepseek/*, openrouter/*, ollama/*, lmstudio/*
                          │                  → Anthropic-compatible APIs, forwarded
                          ├─ groq/*, gemini/*, mistral/*, cerebras/*, together/*, xai/*
@@ -48,9 +49,9 @@ cargo install byom
 Or download a binary from [Releases](https://github.com/baoengineer/byom/releases), for example on an Apple silicon Mac:
 
 ```sh
-curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.4.2-aarch64-apple-darwin.tar.gz
-tar xzf byom-v0.4.2-aarch64-apple-darwin.tar.gz
-mv byom-v0.4.2-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
+curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.4.3-aarch64-apple-darwin.tar.gz
+tar xzf byom-v0.4.3-aarch64-apple-darwin.tar.gz
+mv byom-v0.4.3-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
 xattr -d com.apple.quarantine ~/.local/bin/byom             # macOS: the binary is not notarized
 ```
 
@@ -76,6 +77,7 @@ Inside Claude Code, `/model` lists every model you can use. Claude Code's own fl
 | Provider | ID | Sign-in | Notes |
 |---|---|---|---|
 | OpenAI ChatGPT plan | `openai` | Sign in with ChatGPT | Plus or Pro; per-app usage cap |
+| OpenAI Codex | `openai-codex` | CLIProxyAPI client key | Optional second route: a local [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) holds the Codex sign-in. See [setup](docs/CONFIGURATION.md#openai-codex-through-cliproxyapi) |
 | Z.ai GLM Coding Plan | `zai` | API key | For supported coding tools such as Claude Code |
 | Kimi For Coding | `kimi` | API key | Kimi Code membership |
 | Moonshot AI | `moonshot` | API key | |
@@ -131,7 +133,7 @@ byom logs [-n N]                      recent requests: model, route, latency, to
 
 ## FAQ
 
-**Is this allowed?** byom never imitates another client, reads another tool's credentials, pools accounts, or offers sign-ins that providers forbid for third-party tools (Claude, Copilot, Gemini CLI and Antigravity subscriptions). ChatGPT uses OpenAI's [plan usage in open-source apps](https://developers.openai.com/siwc/token-sharing-open-source) flow under byom's own app name. Z.ai, Kimi and MiniMax plans name Claude Code as a supported client, and requests keep Claude Code's own client identity. For Claude, see [Claude models](#claude-models). Each provider's own plan limits apply.
+**Is this allowed?** byom never imitates another client, reads another tool's credentials, pools accounts, or offers sign-ins that providers forbid for third-party tools (Claude, Copilot, Gemini CLI and Antigravity subscriptions). ChatGPT uses OpenAI's [plan usage in open-source apps](https://developers.openai.com/siwc/token-sharing-open-source) flow under byom's own app name. Z.ai, Kimi and MiniMax plans name Claude Code as a supported client, and requests keep Claude Code's own client identity. `openai-codex` adds no sign-in of its own: it forwards to a CLIProxyAPI that you run, which signs in to Codex with the Codex CLI's client. Whether that is allowed is between you, OpenAI and your workspace; byom shows a refusal as it comes and never moves a request from one OpenAI route to the other. For Claude, see [Claude models](#claude-models). Each provider's own plan limits apply.
 
 **Does it change Claude Code?** No. byom starts the official `claude` with a base URL, a settings file and a session plugin. Run `claude` directly and nothing from byom is there.
 

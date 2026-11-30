@@ -15,7 +15,7 @@ Each provider has a protocol:
 
 | Protocol | Providers | What the bridge does |
 |---|---|---|
-| `anthropic` | anthropic (relay), zai, kimi, moonshot, minimax, deepseek, openrouter, ollama, lmstudio, custom | Forwards the request: base URL swap, model rewritten to the provider's name, credential swap (except the relay), Claude-only `anthropic-beta` dropped. Response status, headers and stream pass through. |
+| `anthropic` | anthropic (relay), openai-codex (a local CLIProxyAPI), zai, kimi, moonshot, minimax, deepseek, openrouter, ollama, lmstudio, custom | Forwards the request: base URL swap, model rewritten to the provider's name, credential swap (except the relay), Claude-only `anthropic-beta` dropped. Response status, headers and stream pass through. |
 | `openai-responses` | openai (ChatGPT plan) | Translates to the Responses API over a per-session WebSocket ([PROVIDER.md](PROVIDER.md)). |
 | `openai-chat` | groq, mistral, gemini, cerebras, together, xai, custom | Translates to Chat Completions and back: text, images, tool calls, reasoning as thinking, usage. |
 

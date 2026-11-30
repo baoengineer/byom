@@ -1,6 +1,8 @@
 //! Providers: where a model ID is served, over which protocol, with which credential.
 //!
-//! Model IDs are `provider/model` (`openai/gpt-5.6-sol`, `kimi/kimi-k3`). Claude models keep
+//! Model IDs are `provider/model` (`openai/gpt-5.6-sol`, `kimi/kimi-k3`). `openai` and
+//! `openai-codex` are separate routes to OpenAI models and are never swapped for each other.
+//! Claude models keep
 //! their native IDs (`claude-opus-5-5`) and go to the `anthropic` provider. A bare non-Claude
 //! ID from a 0.1.0 config is treated as an `openai` model.
 use crate::config::{Config, ProviderConfig};
@@ -94,6 +96,16 @@ const BUILTINS: &[Builtin] = &[
         auth: Auth::ChatGpt,
         signup: "https://chatgpt.com",
         note: "Sign in with ChatGPT; usage counts against your plan and byom's app limit.",
+        models_dev: "openai",
+    },
+    Builtin {
+        id: crate::codexproxy::ID,
+        name: "OpenAI Codex (CLIProxyAPI)",
+        protocol: Protocol::Anthropic,
+        base_url: crate::codexproxy::DEFAULT_BASE,
+        auth: Auth::ApiKey,
+        signup: crate::codexproxy::REPO,
+        note: "Codex through a local CLIProxyAPI, which holds the Codex sign-in with the Codex CLI's own client; byom keeps only the proxy's client key. OpenAI and your workspace decide whether that sign-in is allowed.",
         models_dev: "openai",
     },
     Builtin {
@@ -385,6 +397,18 @@ pub fn claude_only_tool(tool: &serde_json::Value) -> bool {
 pub const NOT_RUNNING: &str = "No model server is running at";
 pub const NOT_RUNNING_HINT: &str = "Start it (for Ollama: ollama serve), or pick another model; byom models shows which are offline.";
 
+/// What to do when a provider's local server is not running.
+pub fn not_running_hint(provider_id: &str) -> String {
+    if provider_id == crate::codexproxy::ID {
+        format!(
+            "Start CLIProxyAPI: {}; or pick another model. byom doctor checks the setup.",
+            crate::codexproxy::start_hint()
+        )
+    } else {
+        NOT_RUNNING_HINT.to_owned()
+    }
+}
+
 pub fn is_local_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
@@ -412,6 +436,12 @@ pub fn reachable(provider: &Provider) -> bool {
         std::time::Duration::from_millis(300),
     )
     .is_ok()
+}
+
+/// Whether a provider is a local server that is not running: the keyless local providers
+/// and the Codex proxy. Other keyed providers count as up wherever they are hosted.
+pub fn offline(provider: &Provider) -> bool {
+    (provider.auth == Auth::None || provider.id == crate::codexproxy::ID) && !reachable(provider)
 }
 
 /// Whether an Anthropic API key is saved or configured, so Claude models work without
@@ -461,6 +491,18 @@ mod tests {
         );
         let (p, _) = route(&config, "gpt-5.6-sol").unwrap();
         assert_eq!(p.id, "openai");
+        let (p, m) = route(&config, "openai-codex/gpt-5.3-codex").unwrap();
+        assert_eq!(
+            (p.id.as_str(), p.protocol, p.auth, m.as_str()),
+            (
+                "openai-codex",
+                Protocol::Anthropic,
+                Auth::ApiKey,
+                "gpt-5.3-codex"
+            )
+        );
+        assert_eq!(p.base_url, "http://127.0.0.1:8317");
+        assert_eq!(canonical("openai-codex/gpt-5.6"), "openai-codex/gpt-5.6");
         assert!(route(&config, "nope/model").is_none());
         assert_eq!(canonical("gpt-5.5"), "openai/gpt-5.5");
         assert_eq!(canonical("claude-haiku-4-5"), "claude-haiku-4-5");
@@ -502,5 +544,18 @@ mod tests {
             (Protocol::OpenAiChat, Auth::None, 1)
         );
         assert!(find(&config, "openai").is_none());
+        // Disabling one OpenAI route leaves the other, at its configured address.
+        config.providers.insert(
+            "openai-codex".into(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:9000".into(),
+                ..Default::default()
+            },
+        );
+        let codex = find(&config, "openai-codex").unwrap();
+        assert_eq!(
+            (codex.base_url.as_str(), codex.auth),
+            ("http://127.0.0.1:9000", Auth::ApiKey)
+        );
     }
 }

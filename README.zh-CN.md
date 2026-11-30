@@ -18,6 +18,7 @@ Claude Code 本身不做任何修改。它的工具、subagent、hooks、MCP 服
 claude (official)
   ▼
 byom router (127.0.0.1) ─┬─ openai/*        → ChatGPT plan (Sign in with ChatGPT)
+                         ├─ openai-codex/*  → Codex through a local CLIProxyAPI (optional)
                          ├─ zai/*, kimi/*, minimax/*, deepseek/*, openrouter/*, ollama/*, lmstudio/*
                          │                  → Anthropic-compatible APIs, forwarded
                          ├─ groq/*, gemini/*, mistral/*, cerebras/*, together/*, xai/*
@@ -48,9 +49,9 @@ cargo install byom
 也可以从 [Releases](https://github.com/baoengineer/byom/releases) 下载二进制文件，以 Apple 芯片的 Mac 为例：
 
 ```sh
-curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.4.2-aarch64-apple-darwin.tar.gz
-tar xzf byom-v0.4.2-aarch64-apple-darwin.tar.gz
-mv byom-v0.4.2-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
+curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.4.3-aarch64-apple-darwin.tar.gz
+tar xzf byom-v0.4.3-aarch64-apple-darwin.tar.gz
+mv byom-v0.4.3-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
 xattr -d com.apple.quarantine ~/.local/bin/byom             # macOS: the binary is not notarized
 ```
 
@@ -76,6 +77,7 @@ byom              # start Claude Code with every signed-in model
 | 服务商 | ID | 登录方式 | 说明 |
 |---|---|---|---|
 | OpenAI ChatGPT 套餐 | `openai` | Sign in with ChatGPT | Plus 或 Pro；每个应用有单独的用量上限 |
+| OpenAI Codex | `openai-codex` | CLIProxyAPI 客户端 key | 可选的第二条路线：由本地的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 持有 Codex 登录。见[配置说明](docs/CONFIGURATION.md#openai-codex-through-cliproxyapi) |
 | Z.ai GLM Coding Plan（智谱 GLM） | `zai` | API key | 适用于 Claude Code 等受支持的编程工具 |
 | Kimi For Coding | `kimi` | API key | 需要 Kimi Code 会员 |
 | Moonshot AI（月之暗面） | `moonshot` | API key | |

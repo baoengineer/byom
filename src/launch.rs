@@ -527,7 +527,7 @@ pub async fn run(model: Option<String>, args: Vec<String>) -> Result<()> {
     let providers = crate::providers::all(&config);
     let offline: Vec<&str> = providers
         .iter()
-        .filter(|p| p.auth == crate::providers::Auth::None && !crate::providers::reachable(p))
+        .filter(|p| crate::providers::offline(p))
         .map(|p| p.id.as_str())
         .collect();
     let roster: Vec<crate::catalog::Entry> = crate::catalog::roster_cached()

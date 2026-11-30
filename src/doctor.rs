@@ -121,6 +121,76 @@ pub async fn run() -> Result<()> {
                     usable += 1;
                 }
             }
+            Auth::ApiKey if provider.id == crate::codexproxy::ID => {
+                use crate::codexproxy::{Probe, guide, probe};
+                let id = provider.id.as_str();
+                let base = provider.base_url.trim_end_matches('/');
+                let key = match crate::providers::api_key(&config, &provider) {
+                    Ok(Some(key)) => key,
+                    // Quiet until set up, unless the proxy is already running without a key.
+                    Ok(None) => {
+                        if probe(&client, &provider, None).await == Probe::KeyRejected {
+                            report.note(
+                                id,
+                                &format!(
+                                    "CLIProxyAPI is running at {base}; byom has no client key (`byom login {id}`)"
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        report.line(false, id, &format!("{e:#}; run `byom login {id}`"));
+                        continue;
+                    }
+                };
+                let state = probe(&client, &provider, Some(&key)).await;
+                let headline = guide(&state, base)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                match &state {
+                    Probe::Serving(models) if !models.is_empty() => {
+                        usable += 1;
+                        report.line(
+                            true,
+                            id,
+                            &format!(
+                                "client key accepted; CLIProxyAPI at {base} serves {} model(s)",
+                                models.len()
+                            ),
+                        );
+                    }
+                    Probe::Stopped => report.line(
+                        false,
+                        id,
+                        &format!("{headline} Fix: {}", crate::codexproxy::start_hint()),
+                    ),
+                    Probe::KeyRejected => report.line(
+                        false,
+                        id,
+                        &format!(
+                            "{headline} Fix: byom login {id} with a key from the proxy's access.api-keys"
+                        ),
+                    ),
+                    Probe::Serving(_) => report.line(
+                        false,
+                        id,
+                        &format!(
+                            "{headline} Fix: {}, then byom models --refresh",
+                            crate::codexproxy::sign_in_hint()
+                        ),
+                    ),
+                    Probe::Unexpected(_) => report.line(
+                        false,
+                        id,
+                        &format!(
+                            "{headline} Fix: byom config set providers.{id}.base_url <url>"
+                        ),
+                    ),
+                }
+            }
             Auth::ApiKey => {
                 let key = crate::providers::api_key(&config, &provider);
                 match key {

@@ -401,6 +401,29 @@ impl Bridge {
                     .get(header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|v| v.starts_with("text/event-stream"));
+                if status >= 400 && provider.id == crate::codexproxy::ID {
+                    // Say whether the proxy refused byom's key or OpenAI refused the sign-in.
+                    let (parts, body) = response.into_parts();
+                    let bytes = axum::body::to_bytes(body, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let explained = crate::codexproxy::explain(
+                        status,
+                        &bytes,
+                        provider.base_url.trim_end_matches('/'),
+                        upstream_model.unwrap_or(model),
+                    );
+                    return match explained {
+                        Some((status, kind, message)) => {
+                            self.write_log(&log, Some(&route), &message, &Value::Null);
+                            error(status, kind, &message)
+                        }
+                        None => {
+                            self.write_log(&log, Some(&route), &outcome, &Value::Null);
+                            Response::from_parts(parts, Body::from(bytes))
+                        }
+                    };
+                }
                 if status >= 400 || !streaming {
                     self.write_log(&log, Some(&route), &outcome, &Value::Null);
                     return response;
@@ -448,7 +471,18 @@ impl Bridge {
                 );
                 Response::from_parts(parts, Body::from_stream(stream))
             }
-            Err(refusal) => {
+            Err(mut refusal) => {
+                if provider.id == crate::codexproxy::ID
+                    && refusal.message.starts_with(crate::providers::NOT_RUNNING)
+                {
+                    refusal.message = format!(
+                        "{} {} for {}. {}",
+                        crate::providers::NOT_RUNNING,
+                        provider.base_url.trim_end_matches('/'),
+                        provider.name,
+                        crate::providers::not_running_hint(&provider.id)
+                    );
+                }
                 self.write_log(&log, Some(&route), &refusal.message, &Value::Null);
                 error(refusal.status, refusal.kind, &refusal.message)
             }

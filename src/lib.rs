@@ -3,6 +3,7 @@ pub mod auth;
 pub mod bridge;
 pub mod catalog;
 pub mod chat;
+pub mod codexproxy;
 pub mod config;
 pub mod doctor;
 pub mod launch;

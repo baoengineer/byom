@@ -81,7 +81,11 @@ fn provider_ready(
                 .flatten()
                 .is_some() =>
         {
-            "ready"
+            if crate::providers::offline(provider) {
+                "offline"
+            } else {
+                "ready"
+            }
         }
         Auth::ApiKey => "no-key",
         Auth::None if crate::providers::reachable(provider) => "ready",

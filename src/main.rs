@@ -28,7 +28,7 @@ enum Command {
         )]
         args: Vec<String>,
     },
-    /// Sign in to a provider: ChatGPT, or save an API key.
+    /// Sign in to a provider: ChatGPT, a local Codex proxy (openai-codex), or save an API key.
     Login {
         /// Provider ID; omit to choose from a list.
         provider: Option<String>,
