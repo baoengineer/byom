@@ -49,9 +49,9 @@ cargo install byom
 也可以从 [Releases](https://github.com/baoengineer/byom/releases) 下载二进制文件，以 Apple 芯片的 Mac 为例：
 
 ```sh
-curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.4.3-aarch64-apple-darwin.tar.gz
-tar xzf byom-v0.4.3-aarch64-apple-darwin.tar.gz
-mv byom-v0.4.3-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
+curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.5.0-aarch64-apple-darwin.tar.gz
+tar xzf byom-v0.5.0-aarch64-apple-darwin.tar.gz
+mv byom-v0.5.0-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
 xattr -d com.apple.quarantine ~/.local/bin/byom             # macOS: the binary is not notarized
 ```
 

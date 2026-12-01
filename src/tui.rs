@@ -5,9 +5,9 @@ use anyhow::{Context, Result, bail};
 use ratatui::{
     Frame,
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{
         Block, BorderType, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table,
         TableState, Tabs, Wrap,
@@ -748,41 +748,6 @@ fn model_detail(e: &Entry) -> String {
     parts.join(" · ")
 }
 
-/// Per model within the last `days`: requests, input tokens, output tokens, estimated cost.
-pub fn usage(log: &[Value], roster: &[Entry], days: u64) -> Vec<(String, u64, u64, u64, f64)> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut rows: Vec<(String, u64, u64, u64, f64)> = Vec::new();
-    for entry in log {
-        let at = entry["at"].as_u64().unwrap_or(0);
-        if now.saturating_sub(at) > days * 86_400 {
-            continue;
-        }
-        let model = crate::providers::canonical(entry["model"].as_str().unwrap_or("?"));
-        let usage = &entry["usage"];
-        let input = usage["input_tokens"].as_u64().unwrap_or(0)
-            + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
-            + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-        let output = usage["output_tokens"].as_u64().unwrap_or(0);
-        let cost = roster.iter().find(|e| e.id == model).map_or(0.0, |p| {
-            (input as f64 * p.cost_input + output as f64 * p.cost_output) / 1_000_000.0
-        });
-        match rows.iter_mut().find(|r| r.0 == model) {
-            Some(row) => {
-                row.1 += 1;
-                row.2 += input;
-                row.3 += output;
-                row.4 += cost;
-            }
-            None => rows.push((model, 1, input, output, cost)),
-        }
-    }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
-    rows
-}
-
 const ACCENT: Color = Color::Cyan;
 
 fn highlight() -> Style {
@@ -794,7 +759,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(2),
         Constraint::Length(1),
         Constraint::Min(6),
-        Constraint::Length(3),
+        Constraint::Length(if app.tab == Tab::Usage { 5 } else { 3 }),
         Constraint::Length(1),
     ])
     .areas(frame.area());
@@ -837,7 +802,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Tab::Roles => draw_roles(frame, app, body),
         Tab::Usage => draw_usage(frame, app, body),
     };
-    let mut lines = vec![Line::from(help)];
+    let mut lines: Vec<Line> = help.lines().map(|l| Line::from(l.to_owned())).collect();
     if !app.status.is_empty() {
         lines.push(Line::from(app.status.clone()).fg(Color::Green));
     }
@@ -1095,57 +1060,76 @@ fn draw_roles(frame: &mut Frame, app: &App, area: Rect) -> String {
 }
 
 fn draw_usage(frame: &mut Frame, app: &App, area: Rect) -> String {
-    let rows = usage(&app.log, &app.roster, app.usage_days);
-    let total: f64 = rows.iter().map(|r| r.4).sum();
-    let table_rows: Vec<Row> = rows
+    let window = crate::usage::Window::from_days(app.usage_days);
+    let report = crate::usage::report(
+        &app.log,
+        &app.roster,
+        &app.config,
+        window,
+        crate::usage::By::Model,
+    );
+    let empty = report.totals.requests + report.totals.errors == 0;
+    let table_rows: Vec<Row> = report
+        .rows
         .iter()
-        .map(|(model, requests, input, output, cost)| {
-            Row::new(vec![
-                Cell::from(model.clone()),
-                Cell::from(requests.to_string()),
-                Cell::from(k(*input)),
-                Cell::from(k(*output)),
-                Cell::from(if *cost == 0.0 {
-                    "-".into()
-                } else {
-                    format!("${cost:.2}")
-                }),
-            ])
+        .map(|r| (r, false))
+        .chain((!empty).then_some((&report.totals, true)))
+        .map(|(row, total)| {
+            let mut cells = vec![Cell::from(row.key.clone())];
+            cells.extend(
+                crate::usage::cells(row)
+                    .into_iter()
+                    .map(|c| Cell::from(Text::from(c).alignment(Alignment::Right))),
+            );
+            let line = Row::new(cells);
+            if total {
+                line.style(Style::new().bold())
+            } else {
+                line
+            }
         })
         .collect();
-    let window = match app.usage_days {
-        1 => "last 24 hours",
-        7 => "last 7 days",
-        _ => "last 30 days",
-    };
     frame.render_widget(
         Table::new(
             table_rows,
             [
-                Constraint::Min(30),
+                Constraint::Fill(1),
+                Constraint::Length(8),
+                Constraint::Length(6),
+                Constraint::Length(3),
                 Constraint::Length(9),
                 Constraint::Length(10),
-                Constraint::Length(10),
-                Constraint::Length(10),
+                Constraint::Length(5),
+                Constraint::Length(9),
             ],
         )
         .header(
-            Row::new(["MODEL", "REQUESTS", "TOKENS IN", "OUT", "EST. COST"])
-                .style(Style::new().dim()),
+            Row::new(
+                std::iter::once(Cell::from("MODEL")).chain(
+                    crate::usage::HEADERS
+                        .iter()
+                        .map(|h| Cell::from(Text::from(*h).alignment(Alignment::Right))),
+                ),
+            )
+            .style(Style::new().dim()),
         )
         .block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .title(format!(" Usage, {window} ")),
+                .title(format!(" Usage, {} ", window.label())),
         ),
         area,
     );
-    if rows.is_empty() {
+    if empty {
         "No requests in this window.".into()
     } else {
         format!(
-            "Estimated at API prices: ${total:.2}. Plan usage (ChatGPT, coding plans) is not billed per token."
+            "{}\n{}",
+            crate::usage::FOOTER,
+            crate::usage::legend(&report).trim_end()
         )
+        .trim_end()
+        .to_owned()
     }
 }
 
@@ -1450,20 +1434,28 @@ mod tests {
     }
 
     #[test]
-    fn usage_sums_tokens_and_cost() {
+    fn usage_tab_aligns_columns_and_marks_plan() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let log = vec![
-            serde_json::json!({"at": now, "model": "zai/glm-5", "usage": {"input_tokens": 400_000, "cache_read_input_tokens": 600_000, "output_tokens": 500_000}}),
-            serde_json::json!({"at": now, "model": "zai/glm-5", "usage": null}),
-            serde_json::json!({"at": now - 3 * 86_400, "model": "zai/glm-5", "usage": {"input_tokens": 5}}),
+        let mut app = app();
+        app.log = vec![
+            serde_json::json!({"at": now, "model": "ollama/qwen3", "outcome": "ok", "usage": {"input_tokens": 400_000, "cache_read_input_tokens": 600_000, "output_tokens": 500_000}}),
+            serde_json::json!({"at": now, "model": "zai/glm-5", "outcome": "ok", "usage": {"input_tokens": 5, "output_tokens": 5}}),
+            serde_json::json!({"at": now, "model": "zai/glm-5", "outcome": "HTTP 429", "usage": null}),
         ];
-        let rows = usage(&log, &roster(), 1);
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].1, rows[0].2, rows[0].3), (2, 1_000_000, 500_000));
-        assert!((rows[0].4 - 2.0).abs() < 1e-9);
-        assert_eq!(usage(&log, &roster(), 7)[0].1, 3);
+        app.tab = Tab::Usage;
+        let text = screen(&mut app);
+        let header = text.lines().find(|l| l.contains(" OK ")).unwrap();
+        let zai = text.lines().find(|l| l.contains("zai/glm-5")).unwrap();
+        let end = |l: &str, w: &str| l[..l.find(w).unwrap()].chars().count() + w.len();
+        assert!(
+            header.contains("ERRORS") && header.contains("CACHE READ"),
+            "{text}"
+        );
+        assert_eq!(zai.chars().nth(end(header, "OUT") - 1), Some('5'), "{text}");
+        assert!(zai.contains("plan"), "{text}");
+        assert!(text.contains("$2.00"), "{text}");
     }
 }

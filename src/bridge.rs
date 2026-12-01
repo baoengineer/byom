@@ -45,6 +45,25 @@ pub struct Bridge {
     keys: KeyCache,
 }
 
+/// Session model files older than this are removed when the bridge starts.
+const SESSION_FILE_DAYS: u64 = 30;
+
+/// Remove session model files that have not changed for `SESSION_FILE_DAYS`.
+fn prune_sessions(dir: &Path) {
+    let limit = std::time::Duration::from_secs(SESSION_FILE_DAYS * 24 * 3600);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > limit);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 type KeyCache = std::sync::Mutex<std::collections::HashMap<String, String>>;
 
 /// A provider's API key; only `!command` output is cached, so saved and literal keys
@@ -104,6 +123,7 @@ pub async fn serve(port: u16) -> Result<()> {
         forward: http,
         keys: Default::default(),
     });
+    prune_sessions(&crate::store::sessions_dir()?);
     upstream.warm();
     let refresh = bridge.clone();
     tokio::spawn(async move {
@@ -319,6 +339,42 @@ struct Log {
 }
 
 impl Bridge {
+    /// Note that a session is about to send a request to a model, in
+    /// `logs/sessions/<first 8 of the session ID>`, one model ID per line. Written before the
+    /// request leaves, so the path guard hook sees a model switch on the next tool call.
+    fn record_session_model(&self, session: Option<&str>, model: &str) {
+        let (Some(session), Some(log)) = (session, self.log.as_deref()) else {
+            return;
+        };
+        let name: String = session.chars().take(8).collect();
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if name.is_empty() || !name.chars().all(plain) || model.contains('\n') {
+            return;
+        }
+        let Some(dir) = log.parent().map(|logs| logs.join("sessions")) else {
+            return;
+        };
+        if crate::store::private_dir(&dir).is_err() {
+            return;
+        }
+        let path = dir.join(name);
+        // Read on every request, so a line removed from the file is written again. Anything
+        // but a plain file is left alone; the hook refuses when it finds one.
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return,
+            Ok(_) => {
+                let known = fs::read_to_string(&path).unwrap_or_default();
+                if known.lines().any(|line| line == model) {
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{model}");
+        }
+    }
+
     fn config(&self) -> Config {
         crate::config::load().unwrap_or_else(|_| self.startup.clone())
     }
@@ -552,7 +608,8 @@ impl Bridge {
         if let Some(key) = &key {
             request = request.bearer_auth(key);
         }
-        let response = match request.send().await {
+        let sent = request.send().await;
+        let response = match sent {
             Ok(response) => response,
             Err(e) if e.is_connect() && !crate::providers::reachable(provider) => {
                 let message = format!(
@@ -630,7 +687,7 @@ impl Bridge {
         let log_path = self.log.clone();
         let output = stream::unfold(
             Some((source, translator, frames, log, log_path, permit)),
-            |slot| async move {
+            move |slot| async move {
                 let (mut source, mut translator, mut frames, log, log_path, permit) = slot?;
                 loop {
                     if let Some(event) = frames.pop_front() {
@@ -746,8 +803,15 @@ async fn messages(State(state): State<Arc<Bridge>>, request: Request) -> Respons
             .map(|m| crate::providers::canonical(m)),
     );
     let permit = Arc::new(permit);
+    let session = incoming
+        .headers
+        .get("x-claude-code-session-id")
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| crate::request::metadata_session(&input));
     let mut response = None;
     for (attempt, model) in chain.iter().enumerate() {
+        state.record_session_model(session.as_deref(), model);
         let mut input = input.clone();
         if attempt > 0 {
             input["model"] = Value::String(model.clone());
@@ -1051,7 +1115,7 @@ impl ChatSource {
                     self.done = true;
                     break;
                 }
-                match serde_json::from_str(&frame.data) {
+                match serde_json::from_str::<Value>(&frame.data) {
                     Ok(chunk) => self.queue.push_back(chunk),
                     Err(_) => {
                         return Err(ProviderError::new(

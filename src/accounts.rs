@@ -96,6 +96,13 @@ fn ids(providers: &[Provider]) -> String {
         .join(", ")
 }
 
+fn unknown_provider(config: &crate::config::Config, id: &str) -> String {
+    format!(
+        "unknown provider {id:?}. Providers: {}",
+        ids(&crate::providers::all(config))
+    )
+}
+
 pub async fn login(provider: Option<String>) -> Result<()> {
     let config = crate::config::load()?;
     let provider = match provider {
@@ -103,12 +110,9 @@ pub async fn login(provider: Option<String>) -> Result<()> {
         Some(id) if id == "chatgpt" => {
             crate::providers::find(&config, "openai").context("openai provider is disabled")?
         }
-        Some(id) => crate::providers::find(&config, &id).with_context(|| {
-            format!(
-                "unknown provider {id:?}. Providers: {}",
-                ids(&crate::providers::all(&config))
-            )
-        })?,
+        Some(id) => {
+            crate::providers::find(&config, &id).with_context(|| unknown_provider(&config, &id))?
+        }
         None => choose(&config)?,
     };
     if provider.id == crate::codexproxy::ID {
@@ -227,6 +231,15 @@ async fn login_codex_proxy(config: &crate::config::Config, provider: &Provider) 
 }
 
 pub async fn logout(provider: String) -> Result<()> {
+    // A sign-in saved for a provider since removed from config can still be cleared.
+    // A broken config.json must not block clearing it, so the check is skipped then.
+    if let Ok(config) = crate::config::load()
+        && provider != "chatgpt"
+        && crate::providers::find(&config, &provider).is_none()
+        && crate::store::auth::get(&provider)?.is_none()
+    {
+        bail!("{}", unknown_provider(&config, &provider));
+    }
     let _lock = crate::store::lock().await?;
     let removed = crate::store::auth::remove(&provider)?;
     drop(_lock);

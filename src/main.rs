@@ -34,7 +34,10 @@ enum Command {
         provider: Option<String>,
     },
     /// Remove a provider's saved sign-in or key.
-    Logout { provider: String },
+    Logout {
+        /// Provider ID, such as `openai` or `zai`; `byom auth` lists them.
+        provider: String,
+    },
     /// Show each provider's sign-in status.
     Auth,
     /// List available models.
@@ -58,9 +61,34 @@ enum Command {
         action: Option<ConfigAction>,
     },
     /// Check Claude Code, sign-ins, the relay, the bridge and each provider.
-    Doctor,
+    Doctor {
+        /// One JSON object on stdout: checks and a summary; exits 1 when a check fails.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Exit 2 when the model is not local and the current folder or a path is listed in path-rules.json.
+    CheckPaths {
+        /// Model ID; defaults to ANTHROPIC_MODEL, then the configured model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Paths a tool is about to read.
+        paths: Vec<std::path::PathBuf>,
+        /// Say which model may read each path and which rule matched.
+        #[arg(long)]
+        explain: bool,
+    },
+    /// Show roles, aliases, fallbacks and local-only folders in one view.
+    Routes {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Report whether the bridge is running.
-    Status,
+    Status {
+        /// One JSON object on stdout: running, port, pid, providers, recent requests.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the running bridge; refuses while sessions are using it, unless --force.
     Stop {
         /// Stop even though open sessions would lose their connection.
@@ -74,6 +102,33 @@ enum Command {
         /// Number of requests to show.
         #[arg(short = 'n', long, default_value_t = 20)]
         lines: usize,
+        /// Only this model ID or ID prefix, such as `zai/` or `openai/gpt-5`.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only requests to this provider ID.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Only failed requests and HTTP 429.
+        #[arg(long)]
+        errors: bool,
+        /// Only requests since an age (30m, 6h, 24h, 7d) or a local date (YYYY-MM-DD).
+        #[arg(long)]
+        since: Option<String>,
+        /// Print one JSON object per line instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Requests, errors, tokens and estimated cost from the request log.
+    Usage {
+        /// Time window: 24h, 7d or 30d.
+        #[arg(long, default_value = "7d", value_parser = ["24h", "7d", "30d"])]
+        window: String,
+        /// Group rows by model, provider or day.
+        #[arg(long, default_value = "model", value_parser = ["model", "provider", "day"])]
+        by: String,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     #[command(hide = true, name = "auth-status")]
     AuthStatus,
@@ -87,12 +142,34 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Print a setting, such as `model` or `providers.zai.models`.
-    Get { key: String },
-    /// Set a setting; lists take comma-separated values.
-    Set { key: String, value: String },
+    /// Print a setting, such as `model` or `providers.zai.models`. API keys print redacted.
+    Get {
+        /// Setting path, such as `model`, `aliases.haiku` or `providers.zai.api_key`.
+        /// A model ID with a slash stays whole: `fallbacks.zai/glm-5`.
+        key: String,
+        /// Print secrets as stored instead of redacted.
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Set a setting; lists take comma-separated values. Model IDs are checked.
+    Set {
+        /// Setting path, such as `model`, `aliases.haiku`, `providers.zai.api_key` or
+        /// `fallbacks.zai/glm-5`. `byom config keys` lists them.
+        key: String,
+        /// New value. Lists, such as `providers.<id>.models` and `fallbacks.<model>`, take
+        /// comma-separated values. An API key can be `$ENV_VAR` or `!command`.
+        value: String,
+        /// Write a model ID even when it is not a known model.
+        #[arg(long)]
+        force: bool,
+    },
     /// Remove a setting, returning it to its default.
-    Unset { key: String },
+    Unset {
+        /// Setting path, as for `set`, such as `model` or `fallbacks.zai/glm-5`.
+        key: String,
+    },
+    /// List every settable key with a description and its current value.
+    Keys,
     /// Print the config file path.
     Path,
 }
@@ -150,19 +227,39 @@ async fn main() -> Result<()> {
         Command::Config {
             action: Some(action),
         } => match action {
-            ConfigAction::Get { key } => byom::config::cli_get(&key),
-            ConfigAction::Set { key, value } => byom::config::cli_set(&key, Some(&value)),
-            ConfigAction::Unset { key } => byom::config::cli_set(&key, None),
+            ConfigAction::Get { key, reveal } => byom::config::cli_get(&key, reveal),
+            ConfigAction::Set { key, value, force } => {
+                byom::config::cli_set(&key, Some(&value), force)
+            }
+            ConfigAction::Unset { key } => byom::config::cli_set(&key, None, false),
+            ConfigAction::Keys => byom::config::cli_keys(),
             ConfigAction::Path => {
                 println!("{}", byom::store::config_path()?.display());
                 Ok(())
             }
         },
-        Command::Doctor => byom::doctor::run().await,
-        Command::Status => byom::launch::status().await,
+        Command::Doctor { json } => byom::doctor::run(json).await,
+        Command::CheckPaths {
+            model,
+            paths,
+            explain,
+        } => byom::pathrules::run(model, paths, explain),
+        Command::Routes { json } => byom::routes::run(json),
+        Command::Status { json } => byom::launch::status(json).await,
         Command::Stop { force } => byom::launch::stop(force).await,
         Command::Restart => byom::launch::restart().await,
-        Command::Logs { lines } => byom::roster::print_logs(lines),
+        Command::Logs {
+            lines,
+            model,
+            provider,
+            errors,
+            since,
+            json,
+        } => {
+            let filter = byom::roster::log_filter(model, provider, errors, since)?;
+            byom::roster::print_logs(lines, &filter, json)
+        }
+        Command::Usage { window, by, json } => byom::usage::run(&window, &by, json),
         Command::Bridge { port } => byom::bridge::serve(port).await,
     }
 }

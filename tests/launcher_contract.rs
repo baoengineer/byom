@@ -48,7 +48,10 @@ fn help_and_unconfigured_status_are_local_and_safe() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("run"));
     let output = command(&home, temp.path()).arg("status").output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Bridge is not running"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("byom is not running. Start a session with: byom")
+    );
     assert!(!home.exists());
 }
 
@@ -218,9 +221,55 @@ printf 'base=%s\ntoken=%s\nmodel=%s\nopus=%s\nsonnet=%s\nhaiku=%s\ntraffic=%s\na
             );
         }
     }
+    for (args, expected) in [
+        (vec!["run"], "openai/configured-model"),
+        (vec!["--resume", "saved-session"], "openai/configured-model"),
+        (vec!["run", "--", "--continue"], "openai/configured-model"),
+        (
+            vec!["run", "chosen-model", "--resume", "saved-session"],
+            "openai/chosen-model",
+        ),
+        (
+            vec!["--resume", "saved-session", "--model", "explicit-model"],
+            "explicit-model",
+        ),
+        (
+            vec!["--continue", "--model=explicit-model"],
+            "explicit-model",
+        ),
+        (
+            vec!["run", "--", "--", "--", "--model=prompt-text"],
+            "openai/configured-model",
+        ),
+    ] {
+        let output = command(&home, &bin).args(&args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let child_args: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("arg=<").and_then(|s| s.strip_suffix('>')))
+            .collect();
+        let options: Vec<_> = child_args
+            .iter()
+            .copied()
+            .take_while(|arg| *arg != "--")
+            .collect();
+        let models: Vec<_> = options
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| {
+                if *arg == "--model" {
+                    Some(options[i + 1])
+                } else {
+                    arg.strip_prefix("--model=")
+                }
+            })
+            .collect();
+        assert_eq!(models, vec![expected], "{args:?}: {stdout}");
+    }
     // Signed in to Claude: Claude Code keeps its credential and Claude defaults.
     let relay = command(&home, &bin)
-        .args(["run", "--", "--print", "x"])
+        .args(["run", "--", "--resume", "saved-session", "--print", "x"])
         .env("FAKE_CLAUDE_SIGNED_IN", "true")
         .env("ANTHROPIC_API_KEY", "user-anthropic-key")
         .env("CLAUDE_CODE_USE_BEDROCK", "1")
@@ -254,6 +303,17 @@ printf 'base=%s\ntoken=%s\nmodel=%s\nopus=%s\nsonnet=%s\nhaiku=%s\ntraffic=%s\na
         "first relay run explains the relay"
     );
 
+    fs::write(home.join("config.json"), r#"{"relay":true}"#).unwrap();
+    let native = command(&home, &bin)
+        .args(["--resume", "saved-session"])
+        .env("FAKE_CLAUDE_SIGNED_IN", "true")
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    let stdout = String::from_utf8_lossy(&native.stdout);
+    assert!(!stdout.contains("arg=<--model"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "model="), "{stdout}");
+
     let wrong_home = temp.path().join("wrong-state");
     fs::create_dir(&wrong_home).unwrap();
     fs::write(wrong_home.join("bridge.key"), "b".repeat(64)).unwrap();
@@ -280,5 +340,114 @@ printf 'base=%s\ntoken=%s\nmodel=%s\nopus=%s\nsonnet=%s\nhaiku=%s\ntraffic=%s\na
         upstream.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock,
         "launch/readiness must not contact the configured upstream"
+    );
+}
+
+/// An empty PATH directory (no claude) and a home with a provider on a closed port.
+fn seeded(temp: &std::path::Path, closed: u16) -> std::path::PathBuf {
+    let home = temp.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("config.json"),
+        serde_json::json!({
+            "providers": {"zai": {"base_url": format!("http://127.0.0.1:{closed}"), "api_key": "sk-test"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    home
+}
+
+fn closed_port() -> u16 {
+    TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn doctor_json_is_one_object_and_exits_like_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = seeded(temp.path(), closed_port());
+    let output = command(&home, temp.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["ok"], false);
+    let checks = view["checks"].as_array().unwrap();
+    let zai = checks.iter().find(|c| c["name"] == "zai").unwrap();
+    assert_eq!(zai["group"], "Providers");
+    assert_eq!(zai["status"], "fail");
+    assert!(zai["detail"].as_str().unwrap().contains("not reachable at"));
+    assert!(zai["fix"].is_string());
+    assert!(view["summary"]["failed"].as_u64().unwrap() >= 1);
+
+    let text = command(&home, temp.path()).arg("doctor").output().unwrap();
+    assert_eq!(text.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("\nProviders\n"));
+    assert!(text.contains("fix: "));
+    assert!(text.contains(" failed\n"));
+    // A key was tried, so this is not a first run.
+    assert!(!text.contains("No provider is set up yet"));
+}
+
+#[test]
+fn doctor_on_an_empty_home_says_what_to_do_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("state");
+    let output = command(&home, temp.path()).arg("doctor").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("No provider is set up yet. Next:\n  1. byom login"));
+    assert!(text.contains("2. byom "));
+}
+
+#[test]
+fn status_json_when_not_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = seeded(temp.path(), closed_port());
+    let output = command(&home, temp.path())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["running"], false);
+    assert!(view["port"].is_u64());
+    assert!(view["pid"].is_null());
+    assert_eq!(view["recent_requests"], 0);
+    let zai = view["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "zai")
+        .unwrap();
+    assert_eq!(zai["ready"], true);
+    assert!(zai["capped_until"].is_null());
+    assert!(zai["last_error"].is_null());
+}
+
+#[test]
+fn models_with_no_provider_ends_with_a_login_hint() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("state");
+    fs::create_dir_all(home.join("cache")).unwrap();
+    // A non-empty cached roster keeps `models` from refreshing over the network.
+    fs::write(
+        home.join("cache/roster.json"),
+        r#"[{"id":"zai/glm-5","provider":"zai","name":"GLM 5","listed":true}]"#,
+    )
+    .unwrap();
+    let output = command(&home, temp.path()).arg("models").output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("zai/glm-5"), "{text}");
+    assert!(
+        text.trim_end()
+            .ends_with("No provider is signed in yet. Run `byom login` to add one."),
+        "{text}"
     );
 }

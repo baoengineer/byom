@@ -515,6 +515,77 @@ fn note_once(marker: &str, text: &str) {
 }
 
 /// Launch Claude Code against the local bridge.
+/// The cached roster without providers that are local servers and not running.
+///
+/// Those would only fail every request, so a session leaves them out.
+pub fn usable_roster(config: &crate::config::Config) -> Vec<crate::catalog::Entry> {
+    let providers = crate::providers::all(config);
+    let offline: Vec<&str> = providers
+        .iter()
+        .filter(|p| crate::providers::offline(p))
+        .map(|p| p.id.as_str())
+        .collect();
+    crate::catalog::roster_cached()
+        .into_iter()
+        .filter(|e| !offline.contains(&e.provider.as_str()))
+        .collect()
+}
+
+/// The plan a session would start with now, with no model requested on the command line.
+pub fn current_plan(config: &crate::config::Config) -> Result<Plan> {
+    let relay = config.relay && claude_signed_in();
+    plan(
+        config,
+        &crate::catalog::cached().unwrap_or_default(),
+        &usable_roster(config),
+        None,
+        relay || crate::providers::claude_key(config),
+    )
+}
+
+/// Each value of `flag` (`--model x` or `--model=x`) in arguments passed on to Claude Code.
+fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut args = args.iter().take_while(|arg| arg.as_str() != "--");
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            values.extend(args.next().map(String::as_str));
+        } else if let Some(value) = arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) {
+            values.push(value);
+        }
+    }
+    values
+}
+
+/// Every model a session can reach at launch, for the local-only folder check. A slot the
+/// plan leaves unset runs Claude Code's own default, which is a Claude model.
+fn session_models(plan: &Plan, args: &[String]) -> Vec<String> {
+    let slot = |value: &Option<String>, setting: &str| {
+        value
+            .clone()
+            .unwrap_or_else(|| format!("claude default (set {setting} to a local model)"))
+    };
+    let mut models = vec![
+        slot(&plan.model, "model"),
+        slot(&plan.opus, "aliases.opus"),
+        slot(&plan.sonnet, "aliases.sonnet"),
+        slot(&plan.background, "background"),
+    ];
+    // An unset subagent slot follows the main model.
+    models.extend(plan.subagent.clone());
+    // Claude Code resolves its own aliases through the slots above.
+    let alias = |m: &str| {
+        let m = m.split('[').next().unwrap_or(m);
+        ["default", "opus", "sonnet", "haiku", "opusplan", "best"].contains(&m)
+    };
+    // Claude Code takes the last `--model`; every value is checked rather than guess which.
+    for flag in ["--model", "--fallback-model"] {
+        let named = flag_values(args, flag).into_iter().filter(|m| !alias(m));
+        models.extend(named.map(crate::providers::canonical));
+    }
+    models
+}
+
 pub async fn run(model: Option<String>, args: Vec<String>) -> Result<()> {
     let config = crate::config::load()?;
     let relay = config.relay && claude_signed_in();
@@ -523,23 +594,23 @@ pub async fn run(model: Option<String>, args: Vec<String>) -> Result<()> {
     if !crate::catalog::roster_exists() {
         crate::catalog::refresh(&config).await;
     }
-    // Local servers that are not running would only fail every request, so they are left out.
-    let providers = crate::providers::all(&config);
-    let offline: Vec<&str> = providers
-        .iter()
-        .filter(|p| crate::providers::offline(p))
-        .map(|p| p.id.as_str())
-        .collect();
-    let roster: Vec<crate::catalog::Entry> = crate::catalog::roster_cached()
-        .into_iter()
-        .filter(|e| !offline.contains(&e.provider.as_str()))
-        .collect();
+    let roster = usable_roster(&config);
     let plan = plan(
         &config,
         &models,
         &roster,
         model,
         relay || crate::providers::claude_key(&config),
+    )?;
+    let rules = crate::pathrules::load()?;
+    let slots = crate::pathrules::PathRules::with_fallbacks(&config, &session_models(&plan, &args));
+    let slots: Vec<&str> = slots.iter().map(String::as_str).collect();
+    rules.check(
+        &config,
+        &slots,
+        &std::env::current_dir()?,
+        &[],
+        &rules.home()?,
     )?;
     let key = ensure_bridge(&client()?).await?;
     if relay {
@@ -559,6 +630,12 @@ pub async fn run(model: Option<String>, args: Vec<String>) -> Result<()> {
         _ => bridge_header,
     };
     let plugin = crate::skill::prepare(&plan.rows)?;
+    // A resumed session can override ANTHROPIC_MODEL, but not an explicit --model.
+    if flag_values(&args, "--model").is_empty()
+        && let Some(model) = &plan.model
+    {
+        command.arg("--model").arg(model);
+    }
     command
         .arg("--settings")
         .arg(plan.settings.to_string())
@@ -627,11 +704,29 @@ pub async fn run(model: Option<String>, args: Vec<String>) -> Result<()> {
     }
 }
 
-pub async fn status() -> Result<()> {
+pub async fn status(json: bool) -> Result<()> {
     let client = client()?;
-    if let Some(key) = key().await?
-        && let Some(version) = ready(&client, &key).await
-    {
+    let version = match key().await? {
+        Some(key) => ready(&client, &key).await,
+        None => None,
+    };
+    if json {
+        let config = crate::config::load().unwrap_or_default();
+        let view = serde_json::json!({
+            "running": version.is_some(),
+            "port": port(),
+            // The bridge does not record its process ID.
+            "pid": serde_json::Value::Null,
+            "providers": crate::roster::providers_json(&config, claude_signed_in()),
+            "recent_requests": recent_requests(),
+        });
+        println!("{}", serde_json::to_string_pretty(&view)?);
+        if version.is_none() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(version) = version {
         println!(
             "Bridge {version} ready at http://127.0.0.1:{}; request log: {}",
             port(),
@@ -639,10 +734,8 @@ pub async fn status() -> Result<()> {
         );
         return Ok(());
     }
-    bail!(
-        "Bridge is not running on port {}. byom run starts it.",
-        port()
-    );
+    eprintln!("byom is not running. Start a session with: byom");
+    std::process::exit(1);
 }
 
 /// Requests the bridge served in the last ten minutes; open sessions depend on it.
@@ -772,6 +865,51 @@ mod tests {
         assert_eq!(plan.model.as_deref(), Some("openai/gpt-luna"));
         assert_eq!(plan.context_tokens, None);
         assert_eq!(plan.sonnet, None);
+    }
+
+    #[test]
+    fn local_only_check_sees_unset_slots_and_the_model_flag() {
+        let models = [model("big", true)];
+        let local = crate::config::Config {
+            model: "ollama/qwen3".into(),
+            ..Default::default()
+        };
+        // Claude available: the unset alias and background slots run Claude models.
+        let plan = super::plan(&local, &models, &[], None, true).unwrap();
+        let slots = session_models(&plan, &[]);
+        assert_eq!(slots[0], "ollama/qwen3");
+        assert_eq!(slots.iter().filter(|s| s.starts_with("claude ")).count(), 3);
+        let rules = crate::pathrules::PathRules::default();
+        assert!(slots.iter().any(|s| !rules.is_local(&local, s)));
+        // Claude unavailable: every slot follows the local model.
+        let plan = super::plan(&local, &[], &[], None, false).unwrap();
+        assert!(
+            session_models(&plan, &[])
+                .iter()
+                .all(|s| rules.is_local(&local, s))
+        );
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let slots = session_models(&plan, &args(&["--model", "zai/glm-5.3"]));
+        assert_eq!(slots.last().unwrap(), "zai/glm-5.3");
+        let slots = session_models(&plan, &args(&["--model=gpt-5.6-sol"]));
+        assert_eq!(slots.last().unwrap(), "openai/gpt-5.6-sol");
+        // An alias resolves through the slots; arguments after `--` are not Claude Code's.
+        assert_eq!(
+            session_models(&plan, &args(&["--model", "opus[1m]"])).len(),
+            4
+        );
+        assert_eq!(
+            session_models(&plan, &args(&["--", "--model", "x/y"])).len(),
+            4
+        );
+        // Claude Code takes the last --model, so each one counts, as does --fallback-model.
+        let slots = session_models(
+            &plan,
+            &args(&["--model", "ollama/q", "--model", "claude-opus-5-5"]),
+        );
+        assert!(slots.contains(&"claude-opus-5-5".to_owned()));
+        let slots = session_models(&plan, &args(&["--fallback-model=zai/glm-5.3"]));
+        assert_eq!(slots.last().unwrap(), "zai/glm-5.3");
     }
 
     #[test]

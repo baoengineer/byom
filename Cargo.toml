@@ -1,6 +1,6 @@
 [package]
 name = "byom"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -32,6 +32,10 @@ tokio-stream = "0.1"
 tokio-tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 rpassword = "7.5.4"
+unicode-normalization = "0.1.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

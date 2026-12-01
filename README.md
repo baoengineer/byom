@@ -49,9 +49,9 @@ cargo install byom
 Or download a binary from [Releases](https://github.com/baoengineer/byom/releases), for example on an Apple silicon Mac:
 
 ```sh
-curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.4.3-aarch64-apple-darwin.tar.gz
-tar xzf byom-v0.4.3-aarch64-apple-darwin.tar.gz
-mv byom-v0.4.3-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
+curl -LO https://github.com/baoengineer/byom/releases/latest/download/byom-v0.5.0-aarch64-apple-darwin.tar.gz
+tar xzf byom-v0.5.0-aarch64-apple-darwin.tar.gz
+mv byom-v0.5.0-aarch64-apple-darwin/byom ~/.local/bin/    # any directory on your PATH
 xattr -d com.apple.quarantine ~/.local/bin/byom             # macOS: the binary is not notarized
 ```
 
@@ -123,13 +123,20 @@ Then ask for a team, for example: "spawn a reviewer on GPT-5.6-Sol, an implement
 byom [claude flags]                   start Claude Code, as in byom --resume <id>
 byom run <model> [claude flags]       start on a specific model
 byom login [provider]                 sign in, or save an API key
-byom models [--json] [--refresh]      the model roster
-byom config [get|set|unset|path]      settings (no argument: the config screen)
-byom doctor                           check Claude Code, sign-ins, the bridge and each provider
-byom logs [-n N]                      recent requests: model, route, latency, tokens
+byom models [--json] [--refresh] [--provider <id>]   the model roster
+byom config [get|set|unset|keys|path] settings (no argument: the config screen)
+byom routes [--json]                  roles, aliases, fallbacks and local-only folders in one view
+byom doctor [--json]                  check Claude Code, sign-ins, the bridge and each provider
+byom status [--json]                  whether the bridge is running, and each provider's state
+byom logs [-n N] [--model <id>] [--provider <id>] [--errors] [--since <30m|6h|24h|7d|YYYY-MM-DD>] [--json]
+                                      recent requests with local date and time: model, route, latency, tokens
+byom usage [--window 7d] [--by model] [--json]
+                                      requests, errors, tokens and estimated cost
 ```
 
-`byom --help` lists the rest (`logout`, `auth`, `status`, `restart`, `stop`, `--skill`). Settings and credentials are described in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+`byom usage` reads the request log. `--window` is `24h`, `7d` (default) or `30d`; `--by` is `model` (default), `provider` or `day` (one row per local day, oldest first). The OK column counts successful requests; ERRORS and 429 count failures apart from it. The cost column shows `plan` for subscription providers (ChatGPT, Claude, Z.ai, Kimi), `-` when the price is unknown, and otherwise an estimate from public prices, with cache reads priced as input. `--json` prints `{window, by, rows[{key, requests, errors, rate_limited, tokens_in, cache_read, tokens_out, cost_usd, api_equivalent_usd, billing}], totals}`; `billing` is `plan`, `metered` or `unknown`, `cost_usd` is metered spend only and is null on a plan row, so rows add up to `totals`; `api_equivalent_usd` on a plan row is what its tokens would cost at API prices.
+
+`byom --help` lists the rest (`logout`, `auth`, `restart`, `stop`, `--skill`). Settings and credentials are described in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## FAQ
 

@@ -3,7 +3,7 @@
 //! ```text
 //! config.json   settings            auth.json   credentials, keyed by provider
 //! bridge.key    local bridge key    host-id     stable Sign in with ChatGPT host ID
-//! cache/        model catalogs      logs/       bridge.log, bridge.err
+//! cache/        model catalogs      logs/       bridge.log, bridge.err, sessions/
 //! ```
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -33,6 +33,11 @@ pub fn logs_dir() -> Result<PathBuf> {
 
 pub fn log_path() -> Result<PathBuf> {
     Ok(logs_dir()?.join("bridge.log"))
+}
+
+/// One file per Claude Code session, listing the model IDs it has sent requests to.
+pub fn sessions_dir() -> Result<PathBuf> {
+    Ok(logs_dir()?.join("sessions"))
 }
 
 /// Create a directory readable only by the owner, rejecting symlinks and shared modes.

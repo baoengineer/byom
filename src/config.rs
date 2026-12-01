@@ -199,17 +199,192 @@ fn key_parts(key: &str) -> Vec<&str> {
     }
 }
 
-pub fn cli_get(key: &str) -> Result<()> {
-    let value = serde_json::to_value(load()?)?;
-    let found = key_parts(key)
-        .into_iter()
-        .try_fold(&value, |v, part| v.get(part));
-    match found {
-        Some(serde_json::Value::String(s)) => println!("{s}"),
-        Some(other) => println!("{}", serde_json::to_string_pretty(other)?),
-        None => bail!("no setting {key:?}"),
+/// Whether a setting name holds a secret.
+fn is_secret_key(name: &str) -> bool {
+    name == "api_key" || name == "token" || name.ends_with("_token") || name.ends_with("_key")
+}
+
+/// Show a secret as its first 3 and last 4 characters; short secrets only as "(set)".
+/// `$VAR` and `!command` references are not secrets and print as written.
+pub fn redact(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if secret.is_empty() || secret.starts_with('$') || secret.starts_with('!') {
+        secret.to_owned()
+    } else if chars.len() < 12 {
+        "(set)".into()
+    } else {
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}…{tail}")
+    }
+}
+
+fn redact_value(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            for (name, v) in map.iter_mut() {
+                match v {
+                    Value::String(s) if is_secret_key(name) => *s = redact(s),
+                    _ => redact_value(v),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_value),
+        _ => {}
+    }
+}
+
+const TOP_KEYS: [&str; 11] = [
+    "model",
+    "background",
+    "subagent",
+    "aliases",
+    "relay",
+    "upstream_base_url",
+    "context_tokens",
+    "transport",
+    "behaves_as",
+    "teams",
+    "providers",
+];
+const PROVIDER_FIELDS: [&str; 6] = [
+    "name", "protocol", "base_url", "api_key", "models", "disabled",
+];
+const ALIAS_FIELDS: [&str; 3] = ["opus", "sonnet", "haiku"];
+
+/// Whether a path names a setting that exists in the schema, set or not.
+fn is_known_key(parts: &[&str]) -> bool {
+    match parts {
+        [top] => TOP_KEYS.contains(top) || *top == "fallbacks",
+        ["aliases", field] => ALIAS_FIELDS.contains(field),
+        ["fallbacks", _] => true,
+        ["providers", _] => true,
+        ["providers", _, field] => PROVIDER_FIELDS.contains(field),
+        _ => false,
+    }
+}
+
+pub fn cli_get(key: &str, reveal: bool) -> Result<()> {
+    let mut value = serde_json::to_value(load()?)?;
+    let parts = key_parts(key);
+    let found = parts.iter().try_fold(&value, |v, part| v.get(*part));
+    let Some(found) = found else {
+        if is_known_key(&parts) {
+            eprintln!("(unset)");
+            return Ok(());
+        }
+        bail!(
+            "no setting {key:?}. Valid keys: {}, fallbacks.<model>. List them with: byom config keys",
+            TOP_KEYS.join(", ")
+        );
+    };
+    let secret = parts.last().is_some_and(|name| is_secret_key(name));
+    let mut found = found.clone();
+    if !reveal {
+        if secret && let serde_json::Value::String(s) = &mut found {
+            *s = redact(s);
+        } else {
+            redact_value(&mut found);
+        }
+    }
+    value = found;
+    match value {
+        serde_json::Value::String(s) if s.is_empty() => eprintln!("(unset)"),
+        serde_json::Value::String(s) => println!("{s}"),
+        other => println!("{}", serde_json::to_string_pretty(&other)?),
     }
     Ok(())
+}
+
+/// Print every settable key with a one-line description and its current value.
+pub fn cli_keys() -> Result<()> {
+    let config = load()?;
+    let value = serde_json::to_value(&config)?;
+    let show = |parts: &[&str]| -> String {
+        let leaf = parts.last().copied().unwrap_or("");
+        match parts.iter().try_fold(&value, |v, p| v.get(*p)) {
+            Some(serde_json::Value::String(s)) if s.is_empty() => "(unset)".into(),
+            Some(serde_json::Value::String(s)) if is_secret_key(leaf) => redact(s),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(a)) if a.is_empty() => "(unset)".into(),
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            Some(other) => other.to_string(),
+            None => "(unset)".into(),
+        }
+    };
+    let rows: Vec<(String, String, &str)> = vec![
+        ("model", "Main model; empty picks a default"),
+        ("background", "Model for titles and summaries"),
+        ("subagent", "Model for subagents that name none"),
+        ("aliases.opus", "Model the opus alias resolves to"),
+        ("aliases.sonnet", "Model the sonnet alias resolves to"),
+        ("aliases.haiku", "Model the haiku alias resolves to"),
+        (
+            "relay",
+            "Relay Claude models on Claude Code's sign-in (true/false)",
+        ),
+        ("upstream_base_url", "ChatGPT-compatible base URL"),
+        (
+            "context_tokens",
+            "Compaction window; 0 uses the catalog value",
+        ),
+        ("transport", "ChatGPT transport: auto or http"),
+        ("behaves_as", "Claude model whose handling other models get"),
+        ("teams", "Turn on Claude Code agent teams (true/false)"),
+    ]
+    .into_iter()
+    .map(|(k, d)| (k.to_owned(), show(&k.split('.').collect::<Vec<_>>()), d))
+    .collect();
+    let mut rows = rows;
+    let provider_docs = [
+        ("name", "Display name"),
+        ("protocol", "anthropic, openai-chat or openai-responses"),
+        ("base_url", "API base URL"),
+        ("api_key", "Key, $ENV_VAR or !command"),
+        ("models", "Models to offer, comma-separated"),
+        ("disabled", "Hide this provider (true/false)"),
+    ];
+    for id in config.providers.keys() {
+        for (field, doc) in provider_docs {
+            let key = format!("providers.{id}.{field}");
+            let shown = show(&["providers", id, field]);
+            rows.push((key, shown, doc));
+        }
+    }
+    for model in config.fallbacks.keys() {
+        let shown = show(&["fallbacks", model]);
+        rows.push((
+            format!("fallbacks.{model}"),
+            shown,
+            "Models to try in order when this one fails",
+        ));
+    }
+    // Description sits on its own line so rows stay narrow; long values are cut.
+    for (key, shown, doc) in &rows {
+        println!("{key}  {}", truncate(shown, 30));
+        println!("    {doc}");
+    }
+    println!();
+    println!("Also settable, once per provider or model:");
+    for (field, doc) in provider_docs {
+        println!("  providers.<id>.{field:<9} {doc}");
+    }
+    println!("  fallbacks.<model>        Models to try in order when this one fails");
+    Ok(())
+}
+
+/// Cut `s` to `max` characters, ending in an ellipsis when shortened.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let head: String = s.chars().take(max - 1).collect();
+    format!("{head}…")
 }
 
 /// Parse a command-line value for a setting: booleans and numbers where the schema expects
@@ -239,8 +414,146 @@ fn parse_value(key: &str, value: &str) -> serde_json::Value {
     }
 }
 
+/// The model IDs a setting must name, for settings that hold model IDs.
+fn model_ids_in(key: &str, value: &str) -> Vec<String> {
+    let parts = key_parts(key);
+    match parts.as_slice() {
+        ["model" | "background" | "subagent"] | ["aliases", "opus" | "sonnet" | "haiku"] => {
+            vec![value.to_owned()]
+        }
+        ["fallbacks", model] => std::iter::once((*model).to_owned())
+            .chain(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned),
+            )
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Roster IDs plus models named in config, as `provider/model`.
+fn known_models(config: &Config, roster: &[crate::catalog::Entry]) -> Vec<String> {
+    let mut known: Vec<String> = roster.iter().map(|e| e.id.clone()).collect();
+    for provider in crate::providers::all(config) {
+        known.extend(
+            provider
+                .models
+                .iter()
+                .map(|m| format!("{}/{m}", provider.id)),
+        );
+    }
+    known.sort();
+    known.dedup();
+    known
+}
+
+/// Why a model ID is not allowed, or `None` when it is.
+///
+/// Allowed: a model of a configured provider (saved key, sign-in, config entry or a roster
+/// for a local server) that is in that provider's list, when byom has one.
+fn model_problem(config: &Config, roster: &[crate::catalog::Entry], id: &str) -> Option<String> {
+    use crate::providers::{Auth, CLAUDE_PROVIDER};
+    if id.is_empty() {
+        return None;
+    }
+    let id = crate::providers::canonical(id);
+    let (provider_id, name) = crate::providers::split(&id);
+    let Some(provider) = crate::providers::find(config, provider_id) else {
+        return Some(format!(
+            "provider {provider_id:?} is not one byom knows or has configured"
+        ));
+    };
+    let listed: Vec<&str> = provider
+        .models
+        .iter()
+        .map(String::as_str)
+        .chain(
+            roster
+                .iter()
+                .filter(|e| e.provider == provider_id)
+                .map(|e| crate::providers::split(&e.id).1),
+        )
+        .collect();
+    let configured = config.providers.contains_key(provider_id)
+        || crate::providers::api_key(config, &provider)
+            .ok()
+            .flatten()
+            .is_some()
+        || (provider.auth == Auth::ClaudeCode && config.relay)
+        || (provider.auth == Auth::ChatGpt
+            && crate::store::auth::get(provider_id)
+                .ok()
+                .flatten()
+                .is_some())
+        || (provider.auth == Auth::None && !listed.is_empty());
+    if !configured {
+        return Some(if provider_id == CLAUDE_PROVIDER {
+            "Claude models are not available: turn on the relay (`byom config set relay true`) or save an Anthropic key (`byom login anthropic`)".to_owned()
+        } else {
+            format!("provider {provider_id:?} is not set up (`byom login {provider_id}`)")
+        });
+    }
+    if !listed.is_empty() && !listed.contains(&name) {
+        return Some(format!("{provider_id:?} has no model {name:?}"));
+    }
+    None
+}
+
+/// IDs in this setting that are not allowed, each with the reason.
+fn unknown_models(
+    config: &Config,
+    roster: &[crate::catalog::Entry],
+    key: &str,
+    value: &str,
+) -> Vec<(String, String)> {
+    model_ids_in(key, value)
+        .into_iter()
+        .filter_map(|id| model_problem(config, roster, &id).map(|why| (id, why)))
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.to_lowercase().chars().collect();
+    let b: Vec<char> = b.to_lowercase().chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != cb))
+                .min(above + 1)
+                .min(row[j] + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+fn describe_unknown(id: &str, why: &str, known: &[String]) -> String {
+    let limit = (id.chars().count() / 2).max(3);
+    let mut near: Vec<(usize, &String)> = known
+        .iter()
+        .map(|k| {
+            let name = k.split_once('/').map_or(k.as_str(), |(_, n)| n);
+            (edit_distance(id, k).min(edit_distance(id, name)), k)
+        })
+        .filter(|(d, _)| *d <= limit)
+        .collect();
+    near.sort();
+    let mut message = format!("{id:?} is not allowed: {why}.");
+    if !near.is_empty() {
+        let list: Vec<&str> = near.iter().take(3).map(|(_, k)| k.as_str()).collect();
+        message.push_str(&format!(" Did you mean: {}?", list.join(", ")));
+    }
+    message
+}
+
 /// Set (or with `None`, remove) a setting, validating the result before writing.
-pub fn cli_set(key: &str, value: Option<&str>) -> Result<()> {
+pub fn cli_set(key: &str, value: Option<&str>, force: bool) -> Result<()> {
     use serde_json::{Map, Value};
     let path = state_dir()?.join("config.json");
     let mut root = match crate::store::read_private(&path)? {
@@ -274,11 +587,37 @@ pub fn cli_set(key: &str, value: Option<&str>) -> Result<()> {
     let config: Config = serde_json::from_value(root.clone())
         .with_context(|| format!("{key:?} is not a valid setting"))?;
     config.validate()?;
+    if let Some(value) = value {
+        let bad = unknown_models(&config, &crate::catalog::roster_cached(), key, value);
+        if !bad.is_empty() {
+            let known = known_models(&config, &crate::catalog::roster_cached());
+            let message = bad
+                .iter()
+                .map(|(id, why)| describe_unknown(id, why, &known))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let rule = "A model must be provider/model of a configured provider, and in its model list when byom has one.";
+            let message = if crate::catalog::roster_cached().is_empty() {
+                format!(
+                    "{message}\n{rule}\nbyom has no model list yet; run `byom models --refresh` after signing in."
+                )
+            } else {
+                format!("{message}\n{rule}\nRefresh the model list with `byom models --refresh`.")
+            };
+            if !force {
+                bail!("{message}\nNothing was written. Use --force to write it anyway.");
+            }
+            eprintln!("warning: {message}\nWriting it anyway (--force).");
+        }
+    }
     crate::store::write_private(
         &path,
         format!("{}\n", serde_json::to_string_pretty(&root)?).as_bytes(),
     )?;
     match value {
+        Some(value) if is_secret_key(key.rsplit('.').next().unwrap_or(key)) => {
+            println!("{key} = {}", redact(value))
+        }
         Some(value) => println!("{key} = {value}"),
         None => println!("{key} reset to default"),
     }
@@ -387,6 +726,28 @@ mod tests {
             parse_value("fallbacks.openai/gpt-6-astra", "openai/gpt-5.6-sol"),
             serde_json::json!(["openai/gpt-5.6-sol"])
         );
+    }
+
+    #[test]
+    fn redaction_keeps_references_and_hides_keys() {
+        assert_eq!(redact("sk-abcdefghijklmnop1234"), "sk-…1234");
+        assert_eq!(redact("abcdefghijk"), "(set)");
+        assert_eq!(redact("abcdefghijkl"), "abc…ijkl");
+        assert_eq!(redact("$MY_KEY"), "$MY_KEY");
+        assert_eq!(redact("!pass show k"), "!pass show k");
+        assert_eq!(redact(""), "");
+    }
+
+    #[test]
+    fn model_settings_are_found_by_key() {
+        assert_eq!(model_ids_in("model", "a/b"), ["a/b"]);
+        assert_eq!(
+            model_ids_in("fallbacks.x/y", "a/b, c/d"),
+            ["x/y", "a/b", "c/d"]
+        );
+        assert!(model_ids_in("relay", "true").is_empty());
+        assert!(model_ids_in("providers.zai.models", "q").is_empty());
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
     }
 
     #[test]
